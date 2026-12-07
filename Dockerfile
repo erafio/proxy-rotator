@@ -9,16 +9,13 @@ RUN mkdir -p src \
     && printf 'pub fn _stub() {}\n' > src/lib.rs \
     && printf 'fn main() {}\n' > src/main.rs \
     && cargo build --release --locked \
-    && rm -rf src \
-       target/release/proxy-rotator \
-       target/release/libproxy_rotator* \
-       target/release/deps/proxy_rotator* \
-       target/release/deps/libproxy_rotator* \
-       target/release/.fingerprint/proxy-rotator-*
+    && cargo clean -p proxy-rotator --release --offline \
+    && rm -rf src
 
 COPY src ./src
 
-RUN cargo build --release --locked
+RUN cargo build --release --locked \
+    && (/app/target/release/proxy-rotator --build-sanity-check 2>&1 || true) | grep -q "unknown subcommand"
 
 FROM debian:bookworm-slim AS runtime
 
