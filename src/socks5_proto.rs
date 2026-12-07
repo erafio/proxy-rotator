@@ -72,7 +72,10 @@ impl TargetAddr {
             return Ok(Self::Ipv6(v6, port));
         }
 
-        if trimmed.contains('[') || trimmed.contains(']') || trimmed.chars().any(char::is_whitespace) {
+        if trimmed.contains('[')
+            || trimmed.contains(']')
+            || trimmed.chars().any(char::is_whitespace)
+        {
             return Err(ProtoError::InvalidDomain(format!(
                 "invalid characters in domain: {trimmed}"
             )));
@@ -387,7 +390,10 @@ mod tests {
 
         assert_eq!(Socks5Reply::from_byte(0x05), Socks5Reply::ConnectionRefused);
         assert_eq!(Socks5Reply::from_byte(0xff), Socks5Reply::GeneralFailure);
-        assert_eq!(Socks5Command::from_byte(0x03), Some(Socks5Command::UdpAssociate));
+        assert_eq!(
+            Socks5Command::from_byte(0x03),
+            Some(Socks5Command::UdpAssociate)
+        );
         assert_eq!(Socks5Command::from_byte(0x99), None);
     }
 
@@ -415,7 +421,10 @@ mod tests {
 
         for target in [
             TargetAddr::Ipv4(Ipv4Addr::new(8, 8, 8, 8), 53),
-            TargetAddr::Ipv6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888), 53),
+            TargetAddr::Ipv6(
+                Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+                53,
+            ),
         ] {
             let pkt = encode_udp_datagram(&target, b"abc").unwrap();
             let (got_target, got_payload) = parse_udp_datagram(&pkt).unwrap();

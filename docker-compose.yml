@@ -1,0 +1,31 @@
+services:
+  proxy-rotator:
+    build: .
+    container_name: proxy-rotator
+    restart: unless-stopped
+    volumes:
+      - ./config:/config:ro
+    environment:
+      HTTP_BIND: "0.0.0.0:8080"
+      SOCKS5_BIND: "0.0.0.0:1080"
+      ADMIN_BIND: "0.0.0.0:9090"
+      UDP_ADVERTISE_IP: ""
+      UDP_PORT_RANGE: ""
+      PROXY_FILE: "/config/proxies.txt"
+      HEALTH_CHECK_URL: "https://api64.ipify.org?format=json"
+      HEALTH_CHECK_INTERVAL_SECS: "30"
+      HEALTH_CHECK_TIMEOUT_SECS: "10"
+      HEALTH_CHECK_CONCURRENCY: "16"
+      CONNECT_TIMEOUT_SECS: "10"
+      IDLE_TIMEOUT_SECS: "300"
+      MAX_RETRIES: "3"
+      RELOAD_POLL_INTERVAL_SECS: "5"
+      RUST_LOG: "info"
+    networks:
+      proxy-net:
+        aliases:
+          - proxy-rotator
+
+networks:
+  proxy-net:
+    external: true

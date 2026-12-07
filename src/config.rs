@@ -216,10 +216,9 @@ fn parse_idle_timeout(vars: &HashMap<String, String>) -> Result<Option<Duration>
     match vars.get("IDLE_TIMEOUT_SECS") {
         None => Ok(Some(Duration::from_secs(300))),
         Some(raw) => {
-            let secs: u64 = raw
-                .trim()
-                .parse()
-                .map_err(|e: std::num::ParseIntError| invalid("IDLE_TIMEOUT_SECS", e.to_string()))?;
+            let secs: u64 = raw.trim().parse().map_err(|e: std::num::ParseIntError| {
+                invalid("IDLE_TIMEOUT_SECS", e.to_string())
+            })?;
             if secs == 0 {
                 Ok(None)
             } else {
@@ -253,10 +252,7 @@ fn parse_udp_port_range(raw: &str) -> Result<UdpPortRange, ConfigError> {
 fn parse_health_check_url(raw: &str) -> Result<Url, ConfigError> {
     let url = Url::parse(raw).map_err(|e| invalid("HEALTH_CHECK_URL", e.to_string()))?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(invalid(
-            "HEALTH_CHECK_URL",
-            "scheme must be http or https",
-        ));
+        return Err(invalid("HEALTH_CHECK_URL", "scheme must be http or https"));
     }
     if url.host_str().is_none() {
         return Err(invalid("HEALTH_CHECK_URL", "URL must include a host"));
@@ -276,10 +272,7 @@ mod tests {
     fn test_defaults_match_spec() {
         let cfg = Config::from_map(&HashMap::new()).expect("default config should parse");
 
-        assert_eq!(
-            cfg.http_bind,
-            "0.0.0.0:8080".parse::<SocketAddr>().unwrap()
-        );
+        assert_eq!(cfg.http_bind, "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
         assert_eq!(
             cfg.socks5_bind,
             "0.0.0.0:1080".parse::<SocketAddr>().unwrap()

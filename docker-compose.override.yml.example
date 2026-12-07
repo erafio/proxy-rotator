@@ -1,0 +1,13 @@
+# Copy to docker-compose.override.yml for local loopback testing from the host.
+# Ports are bound strictly to 127.0.0.1 so the unauthenticated proxy is never exposed on LAN.
+services:
+  proxy-rotator:
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:1080:1080"
+      - "127.0.0.1:9090:9090"
+      # Uncomment below (along with environment overrides) to test SOCKS5 UDP ASSOCIATE from the host:
+      # - "127.0.0.1:30000-30100:30000-30100/udp"
+    # environment:
+    #   UDP_ADVERTISE_IP: "127.0.0.1"
+    #   UDP_PORT_RANGE: "30000-30100"

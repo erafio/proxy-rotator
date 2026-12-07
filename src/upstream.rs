@@ -169,7 +169,12 @@ pub async fn dial_tcp_with_failover(
     for entry in candidates {
         attempted += 1;
         match connect_tcp_single(&entry.endpoint, target, connect_timeout).await {
-            Ok(stream) => return Ok(DialResult { entry, value: stream }),
+            Ok(stream) => {
+                return Ok(DialResult {
+                    entry,
+                    value: stream,
+                })
+            }
             Err(UpstreamError::ProxyFailure { reason, timed_out }) => {
                 tracing::warn!(
                     endpoint = %entry.endpoint.endpoint_label(),
@@ -234,7 +239,10 @@ pub async fn dial_udp_with_failover(
         match udp_associate_single(&entry.endpoint, connect_timeout).await {
             Ok(assoc) => {
                 pool.set_udp_supported(entry.id, true);
-                return Ok(DialResult { entry, value: assoc });
+                return Ok(DialResult {
+                    entry,
+                    value: assoc,
+                });
             }
             Err(UpstreamError::UdpUnsupported { rep }) => {
                 tracing::debug!(

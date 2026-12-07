@@ -1,8 +1,8 @@
 mod common;
 
 use common::{
-    spawn_mock_http_server, spawn_mock_tcp_echo_server, spawn_mock_udp_echo_server,
-    MockHttpConfig, MockSocks5Config, MockSocks5Server,
+    spawn_mock_http_server, spawn_mock_tcp_echo_server, spawn_mock_udp_echo_server, MockHttpConfig,
+    MockSocks5Config, MockSocks5Server,
 };
 use proxy_rotator::parser::{ProxyAuth, ProxyEndpoint};
 use proxy_rotator::pool::{HealthUpdate, ProxyPool};
@@ -41,7 +41,10 @@ async fn test_connect_tcp_single_with_auth_and_domain_forwarding() {
     let echo = spawn_mock_tcp_echo_server().await;
 
     let mut domain_overrides = HashMap::new();
-    domain_overrides.insert("remote-dns.test".to_string(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    domain_overrides.insert(
+        "remote-dns.test".to_string(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+    );
 
     let mock = MockSocks5Server::spawn(MockSocks5Config {
         required_auth: Some(("alice".to_string(), "s3cr3t_pw".to_string())),
@@ -241,10 +244,7 @@ async fn test_udp_failover_skips_0x07_without_evicting_from_tcp_and_substitutes_
 
     assert_eq!(res.entry.id, p4_id);
     assert_eq!(pool.healthy_count(), 4);
-    assert_eq!(
-        res.value.relay_addr.ip(),
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    );
+    assert_eq!(res.value.relay_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_ne!(res.value.relay_addr.port(), 0);
 
     let snap = pool.status_snapshot();
@@ -263,13 +263,11 @@ async fn test_udp_failover_skips_0x07_without_evicting_from_tcp_and_substitutes_
         .unwrap();
 
     let mut recv_buf = vec![0u8; 4096];
-    let (n, src) = tokio::time::timeout(
-        Duration::from_secs(2),
-        client_udp.recv_from(&mut recv_buf),
-    )
-    .await
-    .expect("UDP echo should arrive")
-    .unwrap();
+    let (n, src) =
+        tokio::time::timeout(Duration::from_secs(2), client_udp.recv_from(&mut recv_buf))
+            .await
+            .expect("UDP echo should arrive")
+            .unwrap();
     assert_eq!(src, res.value.relay_addr);
     let (_reply_target, payload) = parse_udp_datagram(&recv_buf[..n]).unwrap();
     assert_eq!(payload, b"udp-ping");
@@ -458,7 +456,10 @@ async fn test_udp_failover_error_budget_domain_relay_and_control_close() {
     let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let domain_dst = TargetAddr::Domain("udp-echo.test".to_string(), udp_echo.addr.port());
     let req = encode_udp_datagram(&domain_dst, b"domain-udp-payload").unwrap();
-    client_udp.send_to(&req, res.value.relay_addr).await.unwrap();
+    client_udp
+        .send_to(&req, res.value.relay_addr)
+        .await
+        .unwrap();
 
     let mut buf = vec![0u8; 4096];
     let (n, _) = tokio::time::timeout(Duration::from_secs(2), client_udp.recv_from(&mut buf))

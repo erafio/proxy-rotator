@@ -147,9 +147,10 @@ mod tests {
         let (mut b_side, _server) = tokio::io::duplex(4096);
 
         let started = Instant::now();
-        let err = copy_bidirectional_idle(&mut a_side, &mut b_side, Some(Duration::from_millis(80)))
-            .await
-            .expect_err("stalled bidirectional copy should time out");
+        let err =
+            copy_bidirectional_idle(&mut a_side, &mut b_side, Some(Duration::from_millis(80)))
+                .await
+                .expect_err("stalled bidirectional copy should time out");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_millis(500));
 
@@ -179,7 +180,9 @@ mod tests {
         w_res.unwrap();
         let received = r_res.unwrap();
         assert_eq!(received, b"keepalivekeepalivekeepalivekeepalive");
-        let (a_to_b, b_to_a) = p_res.unwrap().expect("active traffic should prevent timeout");
+        let (a_to_b, b_to_a) = p_res
+            .unwrap()
+            .expect("active traffic should prevent timeout");
         assert_eq!(a_to_b, received.len() as u64);
         assert_eq!(b_to_a, 0);
     }
@@ -189,7 +192,10 @@ mod tests {
         let (mut client, mut a_side) = tokio::io::duplex(1024);
         let (mut b_side, mut server) = tokio::io::duplex(1024);
 
-        let pump = tokio::spawn(async move { copy_bidirectional_idle(&mut a_side, &mut b_side, None).await });
+        let pump =
+            tokio::spawn(
+                async move { copy_bidirectional_idle(&mut a_side, &mut b_side, None).await },
+            );
 
         client.write_all(b"hello-no-timeout").await.unwrap();
         client.shutdown().await.unwrap();

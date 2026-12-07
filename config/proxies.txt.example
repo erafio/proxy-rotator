@@ -1,0 +1,19 @@
+# Upstream SOCKS5 proxy list (one proxy per line).
+# Blank lines and lines starting with '#' are ignored.
+# Duplicate endpoints are deduplicated while preserving order.
+# Changes are hot-reloaded automatically every RELOAD_POLL_INTERVAL_SECS.
+
+# 1. Standard SOCKS5 URL (no auth)
+# socks5://192.0.2.10:1080
+
+# 2. SOCKS5 URL with authentication (percent-encode reserved chars like '@' as '%40')
+# socks5h://username:password@192.0.2.11:1080
+
+# 3. IPv6 SOCKS5 URL
+# socks5://[2001:db8::1]:1080
+
+# 4. Plain host:port (no auth)
+# 192.0.2.12:1080
+
+# 5. Plain host:port:user:pass (password may contain ':')
+# 192.0.2.13:1080:username:password
