@@ -1,9 +1,12 @@
 use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-const COPY_BUF_SIZE: usize = 16 * 1024;
 const KEEPALIVE_IDLE_SECS: u64 = 60;
 const KEEPALIVE_INTERVAL_SECS: u64 = 15;
 
@@ -18,26 +21,100 @@ pub fn configure_tcp_keepalive(stream: &TcpStream) {
     }
 }
 
-async fn write_and_flush_with_timeout<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    data: &[u8],
-    timeout: Duration,
-) -> io::Result<()> {
-    tokio::time::timeout(timeout, async {
-        writer.write_all(data).await?;
-        writer.flush().await
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle timeout during write"))?
+struct IdleTrackedStream<'a, S> {
+    inner: &'a mut S,
+    start: tokio::time::Instant,
+    last_activity_us: Arc<AtomicU64>,
 }
 
-async fn shutdown_with_timeout<W: AsyncWrite + Unpin>(
-    writer: &mut W,
+impl<'a, S> IdleTrackedStream<'a, S> {
+    fn new(
+        inner: &'a mut S,
+        start: tokio::time::Instant,
+        last_activity_us: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            inner,
+            start,
+            last_activity_us,
+        }
+    }
+
+    fn record_activity(&self) {
+        let elapsed_us = tokio::time::Instant::now()
+            .saturating_duration_since(self.start)
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        self.last_activity_us
+            .fetch_max(elapsed_us, Ordering::Relaxed);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for IdleTrackedStream<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.record_activity();
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTrackedStream<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = poll {
+            if n > 0 {
+                self.record_activity();
+            }
+        }
+        poll
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = poll {
+            if n > 0 {
+                self.record_activity();
+            }
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+fn idle_deadline(
+    start: tokio::time::Instant,
+    last_activity_us: u64,
     timeout: Duration,
-) -> io::Result<()> {
-    tokio::time::timeout(timeout, writer.shutdown())
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle timeout during shutdown"))?
+) -> Option<tokio::time::Instant> {
+    start
+        .checked_add(Duration::from_micros(last_activity_us))?
+        .checked_add(timeout)
 }
 
 /// Copy bytes bidirectionally between `a` and `b` until both sides hit EOF,
@@ -56,50 +133,40 @@ where
         return tokio::io::copy_bidirectional(a, b).await;
     };
 
-    let mut buf_a = vec![0u8; COPY_BUF_SIZE];
-    let mut buf_b = vec![0u8; COPY_BUF_SIZE];
-    let mut a_eof = false;
-    let mut b_eof = false;
-    let mut a_to_b = 0u64;
-    let mut b_to_a = 0u64;
+    let start = tokio::time::Instant::now();
+    let Some(initial_deadline) = idle_deadline(start, 0, timeout) else {
+        return tokio::io::copy_bidirectional(a, b).await;
+    };
 
-    let sleep = tokio::time::sleep(timeout);
-    tokio::pin!(sleep);
+    let last_activity_us = Arc::new(AtomicU64::new(0));
+    let mut wrapped_a = IdleTrackedStream::new(a, start, Arc::clone(&last_activity_us));
+    let mut wrapped_b = IdleTrackedStream::new(b, start, Arc::clone(&last_activity_us));
 
-    while !(a_eof && b_eof) {
+    let copy_fut = tokio::io::copy_bidirectional(&mut wrapped_a, &mut wrapped_b);
+    tokio::pin!(copy_fut);
+
+    let sleep_fut = tokio::time::sleep_until(initial_deadline);
+    tokio::pin!(sleep_fut);
+
+    loop {
         tokio::select! {
-            res = a.read(&mut buf_a), if !a_eof => {
-                let n = res?;
-                if n == 0 {
-                    a_eof = true;
-                    shutdown_with_timeout(b, timeout).await?;
-                } else {
-                    a_to_b += n as u64;
-                    write_and_flush_with_timeout(b, &buf_a[..n], timeout).await?;
-                    sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
+            biased;
+            res = &mut copy_fut => return res,
+            () = &mut sleep_fut => {
+                let last_us = last_activity_us.load(Ordering::Relaxed);
+                let Some(deadline) = idle_deadline(start, last_us, timeout) else {
+                    return copy_fut.await;
+                };
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "bidirectional copy idle timeout",
+                    ));
                 }
-            }
-            res = b.read(&mut buf_b), if !b_eof => {
-                let n = res?;
-                if n == 0 {
-                    b_eof = true;
-                    shutdown_with_timeout(a, timeout).await?;
-                } else {
-                    b_to_a += n as u64;
-                    write_and_flush_with_timeout(a, &buf_b[..n], timeout).await?;
-                    sleep.as_mut().reset(tokio::time::Instant::now() + timeout);
-                }
-            }
-            () = &mut sleep => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "bidirectional copy idle timeout",
-                ));
+                sleep_fut.as_mut().reset(deadline);
             }
         }
     }
-
-    Ok((a_to_b, b_to_a))
 }
 
 #[cfg(test)]
@@ -213,5 +280,52 @@ mod tests {
         let (a_to_b, b_to_a) = pump.await.unwrap().unwrap();
         assert_eq!(a_to_b, b"hello-no-timeout".len() as u64);
         assert_eq!(b_to_a, b"ack".len() as u64);
+    }
+
+    #[tokio::test]
+    async fn test_copy_bidirectional_idle_full_duplex_under_backpressure() {
+        let (mut client, mut a_side) = tokio::io::duplex(64);
+        let (mut b_side, mut server) = tokio::io::duplex(64);
+
+        let payload_a = vec![b'A'; 512];
+        let payload_b = vec![b'B'; 512];
+
+        let pump = tokio::spawn(async move {
+            copy_bidirectional_idle(&mut a_side, &mut b_side, Some(Duration::from_millis(200)))
+                .await
+        });
+
+        let expected_a = payload_a.clone();
+        let expected_b = payload_b.clone();
+
+        let client_task = tokio::spawn(async move {
+            client.write_all(&payload_a).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            client.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, expected_b);
+        });
+
+        let server_task = tokio::spawn(async move {
+            server.write_all(&payload_b).await.unwrap();
+            server.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, expected_a);
+        });
+
+        let (c_res, s_res, p_res) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(client_task, server_task, pump)
+        })
+        .await
+        .expect("full-duplex transfer under backpressure must not deadlock");
+
+        c_res.unwrap();
+        s_res.unwrap();
+        let (a_to_b, b_to_a) = p_res
+            .unwrap()
+            .expect("full-duplex copy must complete without idle timeout");
+        assert_eq!(a_to_b, 512);
+        assert_eq!(b_to_a, 512);
     }
 }
