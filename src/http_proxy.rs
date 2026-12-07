@@ -15,9 +15,10 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, Sleep};
@@ -60,26 +61,66 @@ pub async fn serve_http_proxy(
                         let cfg = cfg.clone();
                         let mut conn_shutdown = shutdown.clone();
                         conn_tasks.spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req| {
-                                handle_request(req, pool.clone(), cfg.clone())
-                            });
-                            let conn = http1::Builder::new()
-                                .preserve_header_case(true)
-                                .title_case_headers(true)
-                                .serve_connection(io, svc)
-                                .with_upgrades();
-                            tokio::pin!(conn);
+                            let pending_tunnel: PendingTunnel = Arc::new(Mutex::new(None));
+                            let drain_deadline = {
+                                let io = TokioIo::new(stream);
+                                let svc_tunnel = Arc::clone(&pending_tunnel);
+                                let svc = service_fn(move |req| {
+                                    handle_request(
+                                        req,
+                                        pool.clone(),
+                                        cfg.clone(),
+                                        Arc::clone(&svc_tunnel),
+                                    )
+                                });
+                                let conn = http1::Builder::new()
+                                    .preserve_header_case(true)
+                                    .title_case_headers(true)
+                                    .serve_connection(io, svc)
+                                    .with_upgrades();
+                                tokio::pin!(conn);
 
-                            tokio::select! {
-                                res = &mut conn => {
-                                    if let Err(err) = res {
-                                        tracing::debug!(peer = %peer_addr, error = %err, "HTTP client connection ended");
+                                let mut drain_deadline = None;
+                                tokio::select! {
+                                    res = &mut conn => {
+                                        if let Err(err) = res {
+                                            tracing::debug!(peer = %peer_addr, error = %err, "HTTP client connection ended");
+                                        }
+                                    }
+                                    () = wait_shutdown(&mut conn_shutdown) => {
+                                        let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+                                        drain_deadline = Some(deadline);
+                                        conn.as_mut().graceful_shutdown();
+                                        let _ = tokio::time::timeout_at(deadline, &mut conn).await;
                                     }
                                 }
-                                () = wait_shutdown(&mut conn_shutdown) => {
-                                    conn.as_mut().graceful_shutdown();
-                                    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut conn).await;
+                                drain_deadline
+                            };
+
+                            let upgrade = pending_tunnel
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner())
+                                .take();
+                            if let Some(upgrade) = upgrade {
+                                let tunnel_fut = run_connect_tunnel(upgrade);
+                                tokio::pin!(tunnel_fut);
+                                match drain_deadline {
+                                    Some(deadline) => {
+                                        let _ =
+                                            tokio::time::timeout_at(deadline, &mut tunnel_fut).await;
+                                    }
+                                    None => {
+                                        tokio::select! {
+                                            () = &mut tunnel_fut => {}
+                                            () = wait_shutdown(&mut conn_shutdown) => {
+                                                let _ = tokio::time::timeout(
+                                                    SHUTDOWN_DRAIN_TIMEOUT,
+                                                    &mut tunnel_fut,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -111,18 +152,29 @@ pub async fn serve_http_proxy(
         while conn_tasks.join_next().await.is_some() {}
     })
     .await;
-    conn_tasks.abort_all();
+    conn_tasks.shutdown().await;
 
     Ok(())
 }
+
+struct ConnectUpgrade {
+    on_upgrade: hyper::upgrade::OnUpgrade,
+    upstream_stream: TcpStream,
+    target: TargetAddr,
+    label: String,
+    idle_timeout: Option<Duration>,
+}
+
+type PendingTunnel = Arc<Mutex<Option<ConnectUpgrade>>>;
 
 async fn handle_request(
     req: Request<Incoming>,
     pool: ProxyPool,
     cfg: HttpProxyConfig,
+    pending_tunnel: PendingTunnel,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let resp = if req.method() == Method::CONNECT {
-        handle_connect(req, pool, cfg).await
+        handle_connect(req, pool, cfg, pending_tunnel).await
     } else {
         handle_plain_http(req, pool, cfg).await
     };
@@ -133,6 +185,7 @@ async fn handle_connect(
     req: Request<Incoming>,
     pool: ProxyPool,
     cfg: HttpProxyConfig,
+    pending_tunnel: PendingTunnel,
 ) -> Response<ProxyBody> {
     let target = match parse_connect_target(req.uri()) {
         Ok(target) => target,
@@ -141,7 +194,7 @@ async fn handle_connect(
 
     let DialResult {
         entry,
-        value: mut upstream_stream,
+        value: upstream_stream,
     } = match dial_tcp_with_failover(&pool, &target, cfg.connect_timeout, cfg.max_retries).await {
         Ok(res) => res,
         Err(err) => {
@@ -151,34 +204,14 @@ async fn handle_connect(
         }
     };
 
-    let on_upgrade = hyper::upgrade::on(req);
-    let idle_timeout = cfg.idle_timeout;
-    let label = entry.endpoint.endpoint_label();
-    tokio::spawn(async move {
-        match on_upgrade.await {
-            Ok(upgraded) => {
-                let mut upgraded = TokioIo::new(upgraded);
-                if let Err(err) =
-                    copy_bidirectional_idle(&mut upgraded, &mut upstream_stream, idle_timeout).await
-                {
-                    tracing::debug!(
-                        upstream = %label,
-                        target = %target,
-                        error = %err,
-                        "HTTPS CONNECT tunnel closed"
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::debug!(
-                    upstream = %label,
-                    target = %target,
-                    error = %err,
-                    "HTTP CONNECT upgrade failed"
-                );
-            }
-        }
-    });
+    let upgrade = ConnectUpgrade {
+        on_upgrade: hyper::upgrade::on(req),
+        upstream_stream,
+        target,
+        label: entry.endpoint.endpoint_label(),
+        idle_timeout: cfg.idle_timeout,
+    };
+    *pending_tunnel.lock().unwrap_or_else(|err| err.into_inner()) = Some(upgrade);
 
     let mut resp = Response::new(empty_body());
     *resp.status_mut() = StatusCode::OK;
@@ -187,6 +220,36 @@ async fn handle_connect(
             b"Connection Established",
         ));
     resp
+}
+
+async fn run_connect_tunnel(mut upgrade: ConnectUpgrade) {
+    match upgrade.on_upgrade.await {
+        Ok(upgraded) => {
+            let mut upgraded = TokioIo::new(upgraded);
+            if let Err(err) = copy_bidirectional_idle(
+                &mut upgraded,
+                &mut upgrade.upstream_stream,
+                upgrade.idle_timeout,
+            )
+            .await
+            {
+                tracing::debug!(
+                    upstream = %upgrade.label,
+                    target = %upgrade.target,
+                    error = %err,
+                    "HTTPS CONNECT tunnel closed"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::debug!(
+                upstream = %upgrade.label,
+                target = %upgrade.target,
+                error = %err,
+                "HTTP CONNECT upgrade failed"
+            );
+        }
+    }
 }
 
 async fn handle_plain_http(
@@ -647,6 +710,49 @@ mod tests {
         assert_eq!(parsed.target, TargetAddr::Domain("a.test".to_string(), 80));
         assert_eq!(parsed.origin_uri.to_string(), "/hello?x=1");
         assert_eq!(parsed.host_header.unwrap(), "a.test:80");
+
+        // Omitted Host header on absolute-form URI synthesizes Host, including bracketed IPv6.
+        let empty_headers = HeaderMap::new();
+        let omitted_host = parse_plain_http_target(
+            &Method::GET,
+            &"http://example.test:8080/synth".parse().unwrap(),
+            &empty_headers,
+        )
+        .unwrap();
+        assert_eq!(
+            omitted_host.target,
+            TargetAddr::Domain("example.test".to_string(), 8080)
+        );
+        assert_eq!(omitted_host.origin_uri.to_string(), "/synth");
+        assert_eq!(omitted_host.host_header.unwrap(), "example.test:8080");
+
+        let ipv6_omitted = parse_plain_http_target(
+            &Method::GET,
+            &"http://[::1]:8080/v6".parse().unwrap(),
+            &empty_headers,
+        )
+        .unwrap();
+        assert_eq!(
+            ipv6_omitted.target,
+            TargetAddr::Ipv6(Ipv6Addr::LOCALHOST, 8080)
+        );
+        assert_eq!(ipv6_omitted.origin_uri.to_string(), "/v6");
+        assert_eq!(ipv6_omitted.host_header.unwrap(), "[::1]:8080");
+
+        let mut ipv6_headers = HeaderMap::new();
+        ipv6_headers.insert(http::header::HOST, HeaderValue::from_static("[::1]"));
+        let ipv6_default = parse_plain_http_target(
+            &Method::GET,
+            &"http://[::1]/default-port".parse().unwrap(),
+            &ipv6_headers,
+        )
+        .unwrap();
+        assert_eq!(
+            ipv6_default.target,
+            TargetAddr::Ipv6(Ipv6Addr::LOCALHOST, 80)
+        );
+        assert_eq!(ipv6_default.origin_uri.to_string(), "/default-port");
+        assert_eq!(ipv6_default.host_header.unwrap(), "[::1]");
     }
 
     #[test]

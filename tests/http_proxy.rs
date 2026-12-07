@@ -13,8 +13,8 @@ use proxy_rotator::http_proxy::{serve_http_proxy, HttpProxyConfig};
 use proxy_rotator::pool::{HealthUpdate, ProxyPool};
 use proxy_rotator::socks5_proto::TargetAddr;
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -786,6 +786,242 @@ async fn test_connect_idle_timeout_bad_requests_and_body_idle_timeout() {
     let _ = shutdown_tx.send(true);
     server_handle.await.unwrap().unwrap();
     stalled_body_task.abort();
+}
+
+async fn open_connect_tunnel(proxy_addr: SocketAddr, target: SocketAddr) -> TcpStream {
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    client.write_all(req.as_bytes()).await.unwrap();
+
+    let mut reader = BufReader::new(&mut client);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert_eq!(status_line, "HTTP/1.1 200 Connection Established\r\n");
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" {
+            break;
+        }
+    }
+    assert!(reader.buffer().is_empty());
+    drop(reader);
+    client
+}
+
+#[tokio::test]
+async fn test_https_connect_shutdown_drains_and_does_not_leak() {
+    let echo = spawn_mock_tcp_echo_server().await;
+    let upstream = MockSocks5Server::spawn(MockSocks5Config::default()).await;
+
+    // 1. Idle open CONNECT tunnel must wait for drain timeout and abort cleanly without leaking.
+    {
+        let pool = ProxyPool::new(vec![upstream.endpoint()]);
+        mark_all_healthy(&pool);
+
+        let (proxy_addr, shutdown_tx, mut server_handle) = spawn_http_proxy(
+            pool,
+            HttpProxyConfig {
+                connect_timeout: Duration::from_secs(2),
+                idle_timeout: None,
+                max_retries: 1,
+            },
+        )
+        .await;
+
+        let mut client = open_connect_tunnel(proxy_addr, echo.addr).await;
+        client.write_all(b"before-shutdown").await.unwrap();
+        let mut got = [0u8; 15];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"before-shutdown");
+
+        let started = Instant::now();
+        let _ = shutdown_tx.send(true);
+
+        // Must NOT exit immediately at 0ms while the CONNECT tunnel is still active.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), &mut server_handle)
+                .await
+                .is_err(),
+            "serve_http_proxy must wait up to SHUTDOWN_DRAIN_TIMEOUT for active CONNECT tunnels"
+        );
+
+        // Must abort and finish once the 2s drain window elapses.
+        tokio::time::timeout(Duration::from_secs(3), server_handle)
+            .await
+            .expect("serve_http_proxy must complete within drain timeout")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(1800));
+
+        // The tunnel task must have been aborted (not leaked): client read must see EOF promptly.
+        let mut eof_buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut eof_buf))
+            .await
+            .expect("aborted CONNECT tunnel must close client socket without leaking")
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+    }
+
+    // 2. CONNECT tunnel that finishes inside the drain window allows prompt clean exit.
+    {
+        let pool = ProxyPool::new(vec![upstream.endpoint()]);
+        mark_all_healthy(&pool);
+
+        let (proxy_addr, shutdown_tx, mut server_handle) = spawn_http_proxy(
+            pool,
+            HttpProxyConfig {
+                connect_timeout: Duration::from_secs(2),
+                idle_timeout: None,
+                max_retries: 1,
+            },
+        )
+        .await;
+
+        let mut client = open_connect_tunnel(proxy_addr, echo.addr).await;
+        client.write_all(b"open").await.unwrap();
+        let mut open_ack = [0u8; 4];
+        client.read_exact(&mut open_ack).await.unwrap();
+        assert_eq!(&open_ack, b"open");
+
+        let started = Instant::now();
+        let _ = shutdown_tx.send(true);
+
+        // Tunnel continues transferring briefly during the drain window.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        client.write_all(b"drain-ok").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"drain-ok");
+        drop(client);
+
+        tokio::time::timeout(Duration::from_millis(800), &mut server_handle)
+            .await
+            .expect("serve_http_proxy should exit promptly once CONNECT tunnel closes")
+            .unwrap()
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "closed CONNECT tunnel should finish before full 2s drain timeout"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_plain_http_omitted_host_synthesis_and_ipv6_host_preservation() {
+    let target = spawn_mock_http_server(MockHttpConfig::default()).await;
+    let upstream = MockSocks5Server::spawn(MockSocks5Config::default()).await;
+
+    let pool = ProxyPool::new(vec![upstream.endpoint()]);
+    mark_all_healthy(&pool);
+
+    let (proxy_addr, shutdown_tx, server_handle) = spawn_http_proxy(
+        pool,
+        HttpProxyConfig {
+            connect_timeout: Duration::from_secs(2),
+            idle_timeout: Some(Duration::from_secs(2)),
+            max_retries: 1,
+        },
+    )
+    .await;
+
+    // 1. Raw HTTP/1.1 absolute-form request omitting Host header -> proxy synthesizes Host.
+    {
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let raw_req = format!(
+            "GET http://{}/synthesized?k=v HTTP/1.1\r\nConnection: close\r\n\r\n",
+            target.addr
+        );
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+
+        let mut raw_resp = Vec::new();
+        client.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected response: {resp_str}"
+        );
+    }
+
+    let recorded = target.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].uri, "/synthesized?k=v");
+    assert!(
+        recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "host" && v == &target.addr.to_string()),
+        "synthesized Host header missing: {:?}",
+        recorded[0].headers
+    );
+
+    // 2. IPv6 [::1] absolute-form request (both with and without Host) preserves bracketed Host.
+    let v6_listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
+        .await
+        .expect("IPv6 loopback bind should succeed");
+    let v6_addr = v6_listener.local_addr().unwrap();
+    let recorded_v6 = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let recorded_v6_clone = std::sync::Arc::clone(&recorded_v6);
+    let v6_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((stream, _)) = v6_listener.accept().await else {
+                break;
+            };
+            let rec = std::sync::Arc::clone(&recorded_v6_clone);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let rec = std::sync::Arc::clone(&rec);
+                    async move {
+                        let uri = req.uri().to_string();
+                        let host = req
+                            .headers()
+                            .get(http::header::HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        rec.lock().unwrap().push((uri, host));
+                        Ok::<_, hyper::Error>(hyper::Response::new(Full::new(Bytes::from_static(
+                            b"ok",
+                        ))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    for (path, extra_host) in [
+        ("/v6-with-host", format!("Host: {v6_addr}\r\n")),
+        ("/v6-no-host", String::new()),
+    ] {
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        let raw_req =
+            format!("GET http://{v6_addr}{path} HTTP/1.1\r\n{extra_host}Connection: close\r\n\r\n");
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        client.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected IPv6 response: {resp_str}"
+        );
+    }
+
+    let v6_reqs = recorded_v6.lock().unwrap().clone();
+    assert_eq!(
+        v6_reqs,
+        vec![
+            ("/v6-with-host".to_string(), v6_addr.to_string()),
+            ("/v6-no-host".to_string(), v6_addr.to_string()),
+        ]
+    );
+
+    v6_task.abort();
+    let _ = shutdown_tx.send(true);
+    server_handle.await.unwrap().unwrap();
 }
 
 struct MpscBody(tokio::sync::mpsc::Receiver<Bytes>);
