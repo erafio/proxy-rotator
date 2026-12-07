@@ -1,0 +1,415 @@
+diff --git a/cmd/artex-egress-proxy/main.go b/cmd/artex-egress-proxy/main.go
+index e0f4555..ecbbdca 100644
+--- a/cmd/artex-egress-proxy/main.go
++++ b/cmd/artex-egress-proxy/main.go
+@@ -33,6 +33,8 @@ func main() {
+ 		logPath = fmt.Sprintf("/app/data/tasks/%s/egress.jsonl", taskID)
+ 	}
+ 
++	upstreamProxy := strings.TrimSpace(os.Getenv(sandbox.EnvEgressUpstreamProxy))
++
+ 	logger := sandbox.NewEgressLogger(taskID, logPath, os.Stdout)
+ 	defer logger.Close()
+ 
+@@ -40,6 +42,13 @@ func main() {
+ 	if err != nil {
+ 		log.Fatalf("[egress-proxy] invalid scope policy: %v", err)
+ 	}
++	if upstreamProxy != "" {
++		dialer, err := sandbox.NewUpstreamDialer(upstreamProxy)
++		if err != nil {
++			log.Fatalf("[egress-proxy] invalid %s: %v", sandbox.EnvEgressUpstreamProxy, err)
++		}
++		policy.Dialer = dialer
++	}
+ 	proxy := sandbox.NewEgressProxy(policy)
+ 
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+@@ -47,7 +56,7 @@ func main() {
+ 
+ 	httpAddr := fmt.Sprintf(":%d", httpPort)
+ 	socksAddr := fmt.Sprintf(":%d", socksPort)
+-	log.Printf("[egress-proxy] task=%s http=%s socks5=%s domains=%d cidrs=%d", taskID, httpAddr, socksAddr, len(domains), len(cidrs))
++	log.Printf("[egress-proxy] task=%s http=%s socks5=%s upstream=%s domains=%d cidrs=%d", taskID, httpAddr, socksAddr, sandbox.RedactProxyURL(upstreamProxy), len(domains), len(cidrs))
+ 	if err := proxy.ListenAndServe(ctx, httpAddr, socksAddr); err != nil {
+ 		log.Fatalf("[egress-proxy] failed: %v", err)
+ 	}
+diff --git a/cmd/artex-runner/main.go b/cmd/artex-runner/main.go
+index 8303131..47c97f2 100644
+--- a/cmd/artex-runner/main.go
++++ b/cmd/artex-runner/main.go
+@@ -45,8 +45,9 @@ func main() {
+ 		HostWorkspaceRoot: hostWSRoot,
+ 		AuditRoot:         auditRoot,
+ 		HostAuditRoot:     hostAuditRoot,
+-		TaskNetPrefix:     envOr(sandbox.EnvTaskNetPrefix, sandbox.DefaultTaskNetPrefix),
+-		EgressNet:         envOr(sandbox.EnvEgressNet, sandbox.DefaultEgressNet),
++		TaskNetPrefix:       envOr(sandbox.EnvTaskNetPrefix, sandbox.DefaultTaskNetPrefix),
++		EgressNet:           envOr(sandbox.EnvEgressNet, sandbox.DefaultEgressNet),
++		EgressUpstreamProxy: envOr(sandbox.EnvEgressUpstreamProxy, ""),
+ 	})
+ 
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+diff --git a/sandbox/docker.go b/sandbox/docker.go
+index 6632615..20eeb5c 100644
+--- a/sandbox/docker.go
++++ b/sandbox/docker.go
+@@ -30,8 +30,9 @@ type DockerConfig struct {
+ 	HostWorkspaceRoot string // host path used in Docker bind mounts (defaults to WorkspaceRoot)
+ 	AuditRoot         string // proxy-only egress audit log dir (never mounted into worker)
+ 	HostAuditRoot     string // host path used in Docker bind mounts for AuditRoot
+-	TaskNetPrefix     string // default artex-task-
+-	EgressNet         string // default egress-net
++	TaskNetPrefix       string // default artex-task-
++	EgressNet           string // default egress-net
++	EgressUpstreamProxy string // optional upstream proxy URL for artex-egress-proxy
+ }
+ 
+ type taskContainers struct {
+@@ -490,17 +491,21 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
+ 	// Recreate proxy if missing or scope changed.
+ 	if tc == nil || tc.proxyID == "" || tc.scopeHash != sh {
+ 		b.removeContainer(ctx, proxyName)
++		proxyEnv := []string{
++			"ARTEX_TASK_ID=" + taskID,
++			"ARTEX_SCOPE_DOMAINS=" + strings.Join(scopeDomains, ","),
++			"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
++			fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
++			fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
++			"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
++		}
++		if upstream := strings.TrimSpace(b.cfg.EgressUpstreamProxy); upstream != "" {
++			proxyEnv = append(proxyEnv, EnvEgressUpstreamProxy+"="+upstream)
++		}
+ 		proxySpec := map[string]any{
+ 			"Image": b.cfg.ProxyImage,
+ 			"User":  fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
+-			"Env": []string{
+-				"ARTEX_TASK_ID=" + taskID,
+-				"ARTEX_SCOPE_DOMAINS=" + strings.Join(scopeDomains, ","),
+-				"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
+-				fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
+-				fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
+-				"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
+-			},
++			"Env":   proxyEnv,
+ 			"Labels": map[string]string{
+ 				LabelTask:      taskID,
+ 				LabelComponent: ComponentProxy,
+diff --git a/sandbox/types.go b/sandbox/types.go
+index 9995e26..da5c66a 100644
+--- a/sandbox/types.go
++++ b/sandbox/types.go
+@@ -19,8 +19,9 @@ const (
+ 	EnvProxyImage    = "ARTEX_EGRESS_PROXY_IMAGE"
+ 	EnvWorkspaceRoot = "ARTEX_WORKSPACE_ROOT"
+ 	EnvAuditRoot     = "ARTEX_AUDIT_ROOT"
+-	EnvTaskNetPrefix = "ARTEX_TASK_NET_PREFIX"
+-	EnvEgressNet     = "ARTEX_EGRESS_NET"
++	EnvTaskNetPrefix       = "ARTEX_TASK_NET_PREFIX"
++	EnvEgressNet           = "ARTEX_EGRESS_NET"
++	EnvEgressUpstreamProxy = "ARTEX_EGRESS_UPSTREAM_PROXY"
+ 
+ 	DefaultRunnerURL     = "http://artex-runner:8789"
+ 	DefaultRunnerAddr    = ":8789"
+diff --git a/sandbox/upstream_dialer.go b/sandbox/upstream_dialer.go
+new file mode 100644
+index 0000000..2196f1a
+--- /dev/null
++++ b/sandbox/upstream_dialer.go
+@@ -0,0 +1,138 @@
++package sandbox
++
++import (
++	"bufio"
++	"context"
++	"encoding/base64"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"strings"
++	"time"
++
++	"golang.org/x/net/proxy"
++)
++
++// RedactProxyURL formats a proxy URL without its password for startup logs.
++func RedactProxyURL(raw string) string {
++	trimmed := strings.TrimSpace(raw)
++	if trimmed == "" {
++		return "direct"
++	}
++	u, err := url.Parse(trimmed)
++	if err != nil {
++		return "<invalid>"
++	}
++	return u.Redacted()
++}
++
++// NewUpstreamDialer returns a DialContext function that tunnels outbound TCP
++// connections from EgressPolicy through an upstream SOCKS5 or HTTP CONNECT proxy
++// (such as proxy-rotator). Empty input returns (nil, nil) for direct dialing.
++func NewUpstreamDialer(rawURL string) (func(ctx context.Context, network, addr string) (net.Conn, error), error) {
++	trimmed := strings.TrimSpace(rawURL)
++	if trimmed == "" {
++		return nil, nil
++	}
++	u, err := url.Parse(trimmed)
++	if err != nil {
++		return nil, fmt.Errorf("parse upstream proxy URL: %w", err)
++	}
++	host := strings.TrimSpace(u.Hostname())
++	if host == "" {
++		return nil, fmt.Errorf("upstream proxy URL missing host")
++	}
++
++	baseDialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
++	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
++
++	switch scheme {
++	case "socks5", "socks5h":
++		port := u.Port()
++		if port == "" {
++			port = "1080"
++		}
++		proxyAddr := net.JoinHostPort(host, port)
++		var auth *proxy.Auth
++		if u.User != nil {
++			pw, _ := u.User.Password()
++			auth = &proxy.Auth{
++				User:     u.User.Username(),
++				Password: pw,
++			}
++		}
++		d, err := proxy.SOCKS5("tcp", proxyAddr, auth, baseDialer)
++		if err != nil {
++			return nil, fmt.Errorf("create SOCKS5 upstream dialer: %w", err)
++		}
++		return func(ctx context.Context, network, addr string) (net.Conn, error) {
++			if cd, ok := d.(proxy.ContextDialer); ok {
++				return cd.DialContext(ctx, network, addr)
++			}
++			return d.Dial(network, addr)
++		}, nil
++
++	case "http":
++		port := u.Port()
++		if port == "" {
++			port = "80"
++		}
++		proxyAddr := net.JoinHostPort(host, port)
++		var authHeader string
++		if u.User != nil {
++			pw, _ := u.User.Password()
++			creds := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pw))
++			authHeader = "Proxy-Authorization: Basic " + creds + "\r\n"
++		}
++		return func(ctx context.Context, _ string, addr string) (net.Conn, error) {
++			if strings.ContainsAny(addr, "\r\n") {
++				return nil, fmt.Errorf("invalid target address %q", addr)
++			}
++			conn, err := baseDialer.DialContext(ctx, "tcp", proxyAddr)
++			if err != nil {
++				return nil, err
++			}
++			deadline := time.Now().Add(15 * time.Second)
++			if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
++				deadline = ctxDeadline
++			}
++			_ = conn.SetDeadline(deadline)
++
++			reqStr := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", addr, addr, authHeader)
++			if _, err := io.WriteString(conn, reqStr); err != nil {
++				_ = conn.Close()
++				return nil, err
++			}
++			br := bufio.NewReader(conn)
++			resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
++			if err != nil {
++				_ = conn.Close()
++				return nil, err
++			}
++			_ = resp.Body.Close()
++			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
++				_ = conn.Close()
++				return nil, fmt.Errorf("upstream HTTP CONNECT failed: %s", resp.Status)
++			}
++			_ = conn.SetDeadline(time.Time{})
++			if br.Buffered() > 0 {
++				return &bufferedConn{Conn: conn, r: br}, nil
++			}
++			return conn, nil
++		}, nil
++
++	default:
++		return nil, fmt.Errorf("unsupported upstream proxy scheme %q (use socks5, socks5h, or http)", u.Scheme)
++	}
++}
++
++type bufferedConn struct {
++	net.Conn
++	r *bufio.Reader
++}
++
++func (b *bufferedConn) Read(p []byte) (int, error) {
++	return b.r.Read(p)
++}
+diff --git a/sandbox/upstream_dialer_test.go b/sandbox/upstream_dialer_test.go
+new file mode 100644
+index 0000000..6daf841
+--- /dev/null
++++ b/sandbox/upstream_dialer_test.go
+@@ -0,0 +1,151 @@
++package sandbox
++
++import (
++	"bufio"
++	"context"
++	"encoding/base64"
++	"io"
++	"net"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestNewUpstreamDialerEmptyAndInvalid(t *testing.T) {
++	d, err := NewUpstreamDialer("   ")
++	if err != nil || d != nil {
++		t.Fatalf("empty input = (%v, %v), want (nil, nil)", d != nil, err)
++	}
++	if _, err := NewUpstreamDialer("ftp://proxy-rotator:21"); err == nil {
++		t.Fatal("expected error for unsupported scheme")
++	}
++	if _, err := NewUpstreamDialer("socks5://:1080"); err == nil {
++		t.Fatal("expected error for missing host")
++	}
++}
++
++func TestRedactProxyURL(t *testing.T) {
++	if got := RedactProxyURL(""); got != "direct" {
++		t.Fatalf("RedactProxyURL empty = %q, want direct", got)
++	}
++	got := RedactProxyURL("socks5://alice:s3cr3t@proxy-rotator:1080")
++	if strings.Contains(got, "s3cr3t") || !strings.Contains(got, "proxy-rotator:1080") {
++		t.Fatalf("RedactProxyURL leaked or mangled: %q", got)
++	}
++}
++
++func TestUpstreamDialerHTTPConnect(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("u1:p1"))
++	errCh := make(chan error, 1)
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			errCh <- err
++			return
++		}
++		defer conn.Close()
++		req, err := http.ReadRequest(bufio.NewReader(conn))
++		if err != nil {
++			errCh <- err
++			return
++		}
++		if req.Method != http.MethodConnect || req.Host != "93.184.216.34:443" {
++			errCh <- io.ErrUnexpectedEOF
++			return
++		}
++		if req.Header.Get("Proxy-Authorization") != wantAuth {
++			errCh <- io.ErrUnexpectedEOF
++			return
++		}
++		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
++		_, _ = io.Copy(conn, conn)
++		errCh <- nil
++	}()
++
++	dialer, err := NewUpstreamDialer("http://u1:p1@" + ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++
++	c, err := dialer(ctx, "tcp", "93.184.216.34:443")
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, _ = io.WriteString(c, "ping")
++	buf := make([]byte, 4)
++	if _, err := io.ReadFull(c, buf); err != nil {
++		t.Fatal(err)
++	}
++	if string(buf) != "ping" {
++		t.Fatalf("got %q, want ping", string(buf))
++	}
++	_ = c.Close()
++	if err := <-errCh; err != nil {
++		t.Fatalf("mock proxy error: %v", err)
++	}
++}
++
++func TestUpstreamDialerSOCKS5(t *testing.T) {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	errCh := make(chan error, 1)
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			errCh <- err
++			return
++		}
++		defer conn.Close()
++		greet := make([]byte, 3)
++		if _, err := io.ReadFull(conn, greet); err != nil || greet[0] != 0x05 {
++			errCh <- io.ErrUnexpectedEOF
++			return
++		}
++		_, _ = conn.Write([]byte{0x05, 0x00})
++		req := make([]byte, 10)
++		if _, err := io.ReadFull(conn, req); err != nil || req[0] != 0x05 || req[1] != 0x01 || req[3] != 0x01 {
++			errCh <- io.ErrUnexpectedEOF
++			return
++		}
++		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
++		_, _ = io.Copy(conn, conn)
++		errCh <- nil
++	}()
++
++	dialer, err := NewUpstreamDialer("socks5://" + ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++
++	c, err := dialer(ctx, "tcp", "93.184.216.34:80")
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, _ = io.WriteString(c, "pong")
++	buf := make([]byte, 4)
++	if _, err := io.ReadFull(c, buf); err != nil {
++		t.Fatal(err)
++	}
++	if string(buf) != "pong" {
++		t.Fatalf("got %q, want pong", string(buf))
++	}
++	_ = c.Close()
++	if err := <-errCh; err != nil {
++		t.Fatalf("mock socks5 error: %v", err)
++	}
++}
