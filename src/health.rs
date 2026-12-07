@@ -386,6 +386,7 @@ pub async fn run_reload_loop(
 #[derive(Default)]
 struct ReloadState {
     last_meta: Option<(SystemTime, u64)>,
+    last_read_at: Option<SystemTime>,
     last_bytes: Option<Vec<u8>>,
 }
 
@@ -393,6 +394,15 @@ async fn poll_proxy_file(
     pool: &ProxyPool,
     proxy_file: &Path,
     state: &mut ReloadState,
+) -> Option<Vec<ProxyEntry>> {
+    poll_proxy_file_at(pool, proxy_file, state, SystemTime::now()).await
+}
+
+async fn poll_proxy_file_at(
+    pool: &ProxyPool,
+    proxy_file: &Path,
+    state: &mut ReloadState,
+    now: SystemTime,
 ) -> Option<Vec<ProxyEntry>> {
     let meta = match tokio::fs::metadata(proxy_file).await {
         Ok(meta) => meta,
@@ -403,22 +413,30 @@ async fn poll_proxy_file(
                 "failed to stat proxy file; keeping existing pool"
             );
             state.last_meta = None;
+            state.last_read_at = None;
             return None;
         }
     };
 
     let mtime = meta.modified().ok();
     let meta_len = meta.len();
-    if let (Some(mt), Some((prev_mt, prev_len))) = (mtime, state.last_meta) {
-        // Guard against coarse (e.g., 1s) filesystem mtime granularity on rapid same-length edits.
-        let past_racy_window = SystemTime::now()
+    if let (Some(mt), Some((prev_mt, prev_len)), Some(prev_read_at)) =
+        (mtime, state.last_meta, state.last_read_at)
+    {
+        // Only trust unchanged (mtime, len) when the previous read occurred after the 2s coarse-mtime window.
+        let prev_read_past_racy_window = prev_read_at
             .duration_since(mt)
             .is_ok_and(|age| age >= Duration::from_secs(2));
-        if past_racy_window && mt == prev_mt && meta_len == prev_len && state.last_bytes.is_some() {
+        if prev_read_past_racy_window
+            && mt == prev_mt
+            && meta_len == prev_len
+            && state.last_bytes.is_some()
+        {
             return None;
         }
     }
 
+    let read_at = now;
     let bytes = match tokio::fs::read(proxy_file).await {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -428,18 +446,20 @@ async fn poll_proxy_file(
                 "failed to read proxy file; keeping existing pool"
             );
             state.last_meta = None;
+            state.last_read_at = None;
             return None;
         }
     };
 
-    let next_meta = if bytes.len() as u64 == meta_len {
-        mtime.map(|mt| (mt, meta_len))
+    let (next_meta, next_read_at) = if bytes.len() as u64 == meta_len {
+        (mtime.map(|mt| (mt, meta_len)), Some(read_at))
     } else {
-        None
+        (None, None)
     };
 
     if state.last_bytes.as_deref() == Some(bytes.as_slice()) {
         state.last_meta = next_meta;
+        state.last_read_at = next_read_at;
         return None;
     }
 
@@ -452,6 +472,7 @@ async fn poll_proxy_file(
                 "proxy file is not valid UTF-8; keeping existing pool"
             );
             state.last_meta = None;
+            state.last_read_at = None;
             return None;
         }
     };
@@ -466,6 +487,7 @@ async fn poll_proxy_file(
     }
 
     state.last_meta = next_meta;
+    state.last_read_at = next_read_at;
     state.last_bytes = Some(bytes);
 
     let newly_added = pool.reconcile_endpoints(parsed.endpoints);
@@ -507,5 +529,70 @@ mod tests {
         let url = Url::parse("https://api64.ipify.org?format=json").unwrap();
         let checker = HealthChecker::new(url, Duration::from_secs(5), 0);
         assert_eq!(checker.concurrency, 1);
+    }
+
+    fn write_with_mtime(path: &Path, content: &str, mtime: SystemTime) {
+        std::fs::write(path, content).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_reload_detects_same_mtime_and_len_after_racy_read_and_caches_afterward() {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy_file = dir.path().join("proxies.txt");
+        let base_mtime = SystemTime::now() - Duration::from_secs(30);
+
+        // Poll 1 reads within the 2s racy window (read_at - mtime == 100ms < 2s).
+        write_with_mtime(&proxy_file, "10.0.0.1:1080\n", base_mtime);
+        let pool = ProxyPool::new(vec![]);
+        let mut state = ReloadState::default();
+
+        let added1 = poll_proxy_file_at(
+            &pool,
+            &proxy_file,
+            &mut state,
+            base_mtime + Duration::from_millis(100),
+        )
+        .await
+        .expect("initial read should reconcile");
+        assert_eq!(added1.len(), 1);
+        assert_eq!(added1[0].endpoint.endpoint_label(), "10.0.0.1:1080");
+
+        // Overwrite with identical byte length and identical mtime (coarse FS edit inside racy window).
+        write_with_mtime(&proxy_file, "10.0.0.2:1080\n", base_mtime);
+
+        // Poll 2 runs 5s later (now - mtime == 5s >= 2s, but prev_read_at - mtime == 100ms < 2s):
+        // must NOT skip reading and must detect the update!
+        let added2 = poll_proxy_file_at(
+            &pool,
+            &proxy_file,
+            &mut state,
+            base_mtime + Duration::from_secs(5),
+        )
+        .await
+        .expect("post-racy poll must re-read and detect same-(mtime, len) edit");
+        assert_eq!(added2.len(), 1);
+        assert_eq!(added2[0].endpoint.endpoint_label(), "10.0.0.2:1080");
+        assert_eq!(
+            pool.all_entries()[0].endpoint.endpoint_label(),
+            "10.0.0.2:1080"
+        );
+
+        // Poll 3 after prev_read_at >= mtime + 2s must hit the (mtime, len) fast-path and skip fs::read
+        // (verified by observing unchanged pool even when mtime/len are held constant).
+        write_with_mtime(&proxy_file, "10.0.0.3:1080\n", base_mtime);
+        let skipped = poll_proxy_file_at(
+            &pool,
+            &proxy_file,
+            &mut state,
+            base_mtime + Duration::from_secs(10),
+        )
+        .await;
+        assert!(skipped.is_none());
+        assert_eq!(
+            pool.all_entries()[0].endpoint.endpoint_label(),
+            "10.0.0.2:1080"
+        );
     }
 }
