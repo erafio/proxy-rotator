@@ -194,7 +194,7 @@ async fn handle_plain_http(
     pool: ProxyPool,
     cfg: HttpProxyConfig,
 ) -> Response<ProxyBody> {
-    let parsed = match parse_plain_http_target(&req) {
+    let parsed = match parse_plain_http_target(req.method(), req.uri(), req.headers()) {
         Ok(parsed) => parsed,
         Err(reason) => return text_response(StatusCode::BAD_REQUEST, reason),
     };
@@ -216,10 +216,8 @@ async fn handle_plain_http(
     *req.uri_mut() = parsed.origin_uri;
     *req.version_mut() = Version::HTTP_11;
     strip_hop_by_hop_headers(req.headers_mut());
-    if !req.headers().contains_key(http::header::HOST) {
-        if let Some(host_val) = parsed.host_header {
-            req.headers_mut().insert(http::header::HOST, host_val);
-        }
+    if let Some(host_val) = parsed.host_header {
+        req.headers_mut().insert(http::header::HOST, host_val);
     }
     // Single-use upstream connection forces per-request rotation even across client keep-alive.
     req.headers_mut()
@@ -308,67 +306,80 @@ struct PlainHttpTarget {
     host_header: Option<HeaderValue>,
 }
 
-fn parse_plain_http_target(req: &Request<Incoming>) -> Result<PlainHttpTarget, &'static str> {
-    let mut host_iter = req.headers().get_all(http::header::HOST).iter();
-    let existing_host = match (host_iter.next(), host_iter.next()) {
-        (_, Some(_)) => return Err("duplicate Host header"),
+fn parse_plain_authority(authority: &http::uri::Authority) -> Result<TargetAddr, &'static str> {
+    if authority.as_str().contains('@') {
+        return Err("authority must not contain userinfo");
+    }
+    if authority.port_u16() == Some(0) {
+        return Err("invalid port 0 in authority");
+    }
+    let port = authority.port_u16().unwrap_or(80);
+    TargetAddr::from_host_port(authority.host(), port).map_err(|_| "invalid host in authority")
+}
+
+fn parse_host_header(headers: &HeaderMap) -> Result<Option<TargetAddr>, &'static str> {
+    let mut host_iter = headers.get_all(http::header::HOST).iter();
+    match (host_iter.next(), host_iter.next()) {
+        (_, Some(_)) => Err("duplicate Host header"),
         (Some(val), None) => {
             let s = val.to_str().map_err(|_| "invalid Host header")?.trim();
-            if s.is_empty() {
-                return Err("empty Host header");
+            if s.is_empty() || s.contains('@') {
+                return Err("invalid Host header");
             }
-            Some(s)
+            let authority: http::uri::Authority = s.parse().map_err(|_| "malformed Host header")?;
+            parse_plain_authority(&authority).map(Some)
         }
-        (None, None) => None,
-    };
+        (None, None) => Ok(None),
+    }
+}
 
-    let uri = req.uri();
-    if uri.scheme().is_some() || uri.authority().is_some() {
-        if let Some(scheme) = uri.scheme_str() {
-            if !scheme.eq_ignore_ascii_case("http") {
-                return Err("only http:// requests are supported; use CONNECT for HTTPS");
-            }
+fn targets_match(a: &TargetAddr, b: &TargetAddr) -> bool {
+    match (a, b) {
+        (TargetAddr::Ipv4(ip1, p1), TargetAddr::Ipv4(ip2, p2)) => ip1 == ip2 && p1 == p2,
+        (TargetAddr::Ipv6(ip1, p1), TargetAddr::Ipv6(ip2, p2)) => ip1 == ip2 && p1 == p2,
+        (TargetAddr::Domain(h1, p1), TargetAddr::Domain(h2, p2)) => {
+            p1 == p2 && h1.eq_ignore_ascii_case(h2)
+        }
+        _ => false,
+    }
+}
+
+fn parse_plain_http_target(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+) -> Result<PlainHttpTarget, &'static str> {
+    let host_target = parse_host_header(headers)?;
+
+    if let Some(scheme) = uri.scheme_str() {
+        if !scheme.eq_ignore_ascii_case("http") {
+            return Err("only http:// requests are supported; use CONNECT for HTTPS");
         }
         let authority = uri.authority().ok_or("request URI missing authority")?;
-        if authority.port_u16() == Some(0) {
-            return Err("invalid port 0 in request URI");
+        let target = parse_plain_authority(authority)?;
+        if let Some(ref hdr_target) = host_target {
+            if !targets_match(&target, hdr_target) {
+                return Err("Host header conflicts with request URI");
+            }
         }
-        let port = authority.port_u16().unwrap_or(80);
-        let target = TargetAddr::from_host_port(authority.host(), port)
-            .map_err(|_| "invalid host in request URI")?;
 
         let origin_uri = build_origin_uri(uri)?;
-        let host_header = if existing_host.is_some() {
-            None
-        } else {
-            let host_str = match authority.port_u16() {
-                Some(p) => format!("{}:{p}", authority.host()),
-                None => authority.host().to_string(),
-            };
-            let hv = HeaderValue::from_str(&host_str).map_err(|_| "invalid authority host")?;
-            Some(hv)
+        let host_str = match authority.port_u16() {
+            Some(p) => format!("{}:{p}", authority.host()),
+            None => authority.host().to_string(),
         };
+        let host_header = HeaderValue::from_str(&host_str).map_err(|_| "invalid authority host")?;
 
         Ok(PlainHttpTarget {
             target,
             origin_uri,
-            host_header,
+            host_header: Some(host_header),
         })
+    } else if uri.authority().is_some() {
+        Err("authority-form URI requires CONNECT")
     } else {
-        let host_str = existing_host.ok_or("request missing Host header")?;
-        if host_str.contains('@') {
-            return Err("Host header must not contain userinfo");
-        }
-        let authority: http::uri::Authority =
-            host_str.parse().map_err(|_| "malformed Host header")?;
-        if authority.port_u16() == Some(0) {
-            return Err("invalid port 0 in Host header");
-        }
-        let port = authority.port_u16().unwrap_or(80);
-        let target = TargetAddr::from_host_port(authority.host(), port)
-            .map_err(|_| "invalid host in Host header")?;
-
-        let origin_uri = if req.method() == Method::OPTIONS
+        let target = host_target.ok_or("request missing Host header")?;
+        let origin_uri = if method == Method::OPTIONS
             && uri.path_and_query().is_some_and(|pq| pq.as_str() == "*")
         {
             Uri::from_static("*")
@@ -581,6 +592,61 @@ mod tests {
         assert!(parse_connect_target(&"example.test".parse().unwrap()).is_err());
         assert!(parse_connect_target(&"example.test:0".parse().unwrap()).is_err());
         assert!(parse_connect_target(&"http://example.test:443".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn test_parse_plain_http_target_host_and_scheme_validation() {
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::HOST, HeaderValue::from_static("b.test"));
+        assert!(parse_plain_http_target(
+            &Method::GET,
+            &"http://a.test/path".parse().unwrap(),
+            &headers
+        )
+        .is_err());
+
+        let mut userinfo_headers = HeaderMap::new();
+        userinfo_headers.insert(
+            http::header::HOST,
+            HeaderValue::from_static("user:pass@a.test"),
+        );
+        assert!(parse_plain_http_target(
+            &Method::GET,
+            &"http://a.test/path".parse().unwrap(),
+            &userinfo_headers
+        )
+        .is_err());
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(http::header::HOST, HeaderValue::from_static("a.test"));
+        assert!(parse_plain_http_target(
+            &Method::GET,
+            &"http://user:pass@a.test/path".parse().unwrap(),
+            &ok_headers
+        )
+        .is_err());
+
+        let mut auth_headers = HeaderMap::new();
+        auth_headers.insert(http::header::HOST, HeaderValue::from_static("a.test:443"));
+        assert!(parse_plain_http_target(
+            &Method::GET,
+            &"a.test:443".parse().unwrap(),
+            &auth_headers
+        )
+        .is_err());
+
+        // Case-insensitive host & default port 80 normalization still succeed and replace Host.
+        let mut norm_headers = HeaderMap::new();
+        norm_headers.insert(http::header::HOST, HeaderValue::from_static("A.TEST"));
+        let parsed = parse_plain_http_target(
+            &Method::GET,
+            &"http://a.test:80/hello?x=1".parse().unwrap(),
+            &norm_headers,
+        )
+        .unwrap();
+        assert_eq!(parsed.target, TargetAddr::Domain("a.test".to_string(), 80));
+        assert_eq!(parsed.origin_uri.to_string(), "/hello?x=1");
+        assert_eq!(parsed.host_header.unwrap(), "a.test:80");
     }
 
     #[test]

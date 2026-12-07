@@ -697,6 +697,58 @@ async fn test_connect_idle_timeout_bad_requests_and_body_idle_timeout() {
             .await
             .unwrap();
         assert_eq!(bad_scheme.status(), StatusCode::BAD_REQUEST);
+
+        let schemeless_authority = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("example.test:443")
+                    .header("Host", "example.test:443")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(schemeless_authority.status(), StatusCode::BAD_REQUEST);
+
+        let conflicting_host = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("http://a.test/path")
+                    .header("Host", "b.test")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflicting_host.status(), StatusCode::BAD_REQUEST);
+
+        let userinfo_host = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("http://a.test/path")
+                    .header("Host", "user:pass@a.test")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(userinfo_host.status(), StatusCode::BAD_REQUEST);
+
+        let userinfo_uri = sender
+            .send_request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("http://user:pass@a.test/path")
+                    .header("Host", "a.test")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(userinfo_uri.status(), StatusCode::BAD_REQUEST);
     }
     assert_eq!(upstream.connect_count(), prior_connects);
 
